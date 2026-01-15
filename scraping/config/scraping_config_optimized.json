@@ -1,0 +1,86 @@
+{
+    "scraper_configs": [
+        {
+            "scraper_id": "X.apidojo",
+            "cadence_seconds": 600,
+            "labels_to_scrape": [
+                {
+                    "label_choices": [
+                        "#bitcoin",
+                        "#bittensor",
+                        "#btc",
+                        "#cryptocurrency",
+                        "#crypto",
+                        "#tao",
+                        "#AI",
+                        "#artificialintelligence",
+                        "#machinelearning",
+                        "#blockchain",
+                        "#web3"
+                    ],
+                    "max_age_hint_minutes": 120,
+                    "max_data_entities": 100
+                },
+                {
+                    "label_choices": [
+                        "#defi",
+                        "#decentralizedfinance",
+                        "#ethereum",
+                        "#solana",
+                        "#nft",
+                        "#metaverse"
+                    ],
+                    "max_age_hint_minutes": 180,
+                    "max_data_entities": 75
+                }
+            ]
+        },
+        {
+            "scraper_id": "Reddit.json",
+            "cadence_seconds": 300,
+            "labels_to_scrape": [
+                {
+                    "label_choices": [
+                        "r/bittensor_",
+                        "r/Bittensor_",
+                        "r/bitcoin",
+                        "r/btc",
+                        "r/cryptocurrency"
+                    ],
+                    "max_age_hint_minutes": 120,
+                    "max_data_entities": 150
+                },
+                {
+                    "label_choices": [
+                        "r/wallstreetbets",
+                        "r/cryptomarkets",
+                        "r/ethtrader",
+                        "r/solana",
+                        "r/polkadot",
+                        "r/monero"
+                    ],
+                    "max_age_hint_minutes": 180,
+                    "max_data_entities": 100
+                }
+            ]
+        },
+        {
+            "scraper_id": "YouTube.custom.transcript",
+            "cadence_seconds": 1800,
+            "labels_to_scrape": [
+                {
+                    "label_choices": [
+                        "#ytc_c_UCAuUUnT6oDeKwE6v1NGQxug",
+                        "#ytc_c_UCYO_jab_esuFRV4b17AJtAw",
+                        "#ytc_c_UCsXVk37bltHxD1rDPwtNM8Q",
+                        "#ytc_c_UCSHZKyawb77ixDdsGog4iWA",
+                        "#ytc_c_UCR93yACeNzxMSk6Y1cHM2pA",
+                        "#ytc_c_UCbLhGKVY-bJPcawebgtNfbw"
+                    ],
+                    "max_data_entities": 50,
+                    "max_age_hint_minutes": 43200
+                }
+            ]
+        }
+    ]
+}

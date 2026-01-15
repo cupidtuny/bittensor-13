@@ -489,3 +489,51 @@ class SqliteMinerStorage(MinerStorage):
 
             # If we reach the end of the cursor then return all of the data entity buckets.
             return data_entity_buckets
+
+    def delete_old_data(self, cutoff_timebucket_id: int) -> int:
+        """Delete data entities older than the cutoff timebucket.
+        
+        Args:
+            cutoff_timebucket_id: TimeBucket ID threshold. Data older than this will be deleted.
+            
+        Returns:
+            Number of deleted records.
+        """
+        with contextlib.closing(self._create_connection()) as connection:
+            cursor = connection.cursor()
+            
+            # Count first
+            cursor.execute(
+                "SELECT COUNT(*) FROM DataEntity WHERE timeBucketId < ?",
+                (cutoff_timebucket_id,)
+            )
+            count = cursor.fetchone()[0]
+            
+            if count > 0:
+                bt.logging.info(f"Deleting {count} old data entities...")
+                # Delete old data
+                cursor.execute(
+                    "DELETE FROM DataEntity WHERE timeBucketId < ?",
+                    (cutoff_timebucket_id,)
+                )
+                connection.commit()
+                bt.logging.info(f"Deleted {count} old data entities")
+                
+                # Vacuum to reclaim space
+                bt.logging.info("Running VACUUM to reclaim disk space...")
+                cursor.execute("VACUUM")
+                bt.logging.info("VACUUM completed")
+                
+            return count
+
+    def get_database_size_gb(self) -> float:
+        """Get current database size in GB.
+        
+        Returns:
+            Database file size in gigabytes.
+        """
+        import os
+        if os.path.exists(self.database):
+            size_bytes = os.path.getsize(self.database)
+            return size_bytes / (1024 ** 3)
+        return 0.0

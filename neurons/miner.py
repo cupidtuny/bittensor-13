@@ -222,11 +222,12 @@ class Miner:
 
     def get_updated_lookup(self):
         if not self.use_gravity_retrieval:
-            bt.logging.info("Gravity lookup retrieval is not enabled.")
+            bt.logging.info("⚠️ WARNING: Gravity lookup retrieval is not enabled. You're missing dynamic desirability updates!")
+            bt.logging.info("Enable with --gravity=True flag for better scoring")
             return
 
-        # Update interval: 20 minutes (in seconds)
-        update_interval = 1200
+        # Update more frequently to catch new high-value jobs quickly
+        update_interval = 900  # 15 minutes instead of 20
 
         while not self.should_exit:
             try:
@@ -236,42 +237,99 @@ class Miner:
                     async with self._on_demand_client() as client:
                         return await run_retrieval_from_api(client, mode="miner")
 
-                asyncio.run(_fetch_dd_list())
+                model = asyncio.run(_fetch_dd_list())
+                
                 bt.logging.info(
-                    f"New desirable data list has been written to total.json"
+                    f"✅ New desirable data list has been written to total.json at {dt.datetime.utcnow()}"
                 )
-                bt.logging.info(f"Updated dynamic lookup at {dt.datetime.utcnow()}")
+                
+                # Log summary of current priorities
+                if model and hasattr(model, 'jobs'):
+                    bt.logging.info(f"Current dynamic desirability jobs: {len(model.jobs)} active")
 
-                # Sleep for 1 hour before next update
-                bt.logging.info(f"Sleeping for {update_interval // 60} minutes...")
+                # Sleep for 15 minutes before next update
+                bt.logging.info(f"Sleeping for {update_interval // 60} minutes until next DD update...")
                 time.sleep(update_interval)
 
             except Exception as e:
                 bt.logging.error(f"Error in get_updated_lookup: {str(e)}")
                 bt.logging.exception("Exception details:")
-                time.sleep(300)  # Wait 5 minutes before trying again on error
+                # Shorter retry on error (don't wait 5 minutes)
+                bt.logging.info("Retrying in 2 minutes...")
+                time.sleep(120)
+
+    def cleanup_old_data(self):
+        """Periodically clean up data older than 30 days (gets 0 score anyway)"""
+        # Wait 1 hour before first cleanup
+        time.sleep(dt.timedelta(hours=1).total_seconds())
+        
+        while not self.should_exit:
+            try:
+                bt.logging.info("🧹 Starting old data cleanup...")
+                
+                # Calculate cutoff date (30 days old = 0 score)
+                cutoff_date = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=constants.DATA_ENTITY_BUCKET_AGE_LIMIT_DAYS)
+                cutoff_timebucket = TimeBucket.from_datetime(cutoff_date)
+                
+                # Query database for old data count and delete
+                deleted_count = self.storage.delete_old_data(cutoff_timebucket.id)
+                
+                if deleted_count > 0:
+                    bt.logging.info(f"✅ Cleaned up {deleted_count} old data entities (>{constants.DATA_ENTITY_BUCKET_AGE_LIMIT_DAYS} days)")
+                else:
+                    bt.logging.info("✅ No old data to clean up")
+                    
+                # Also check database size
+                db_size_gb = self.storage.get_database_size_gb()
+                max_size_gb = self.config.neuron.max_database_size_gb_hint
+                usage_percent = (db_size_gb / max_size_gb) * 100
+                
+                bt.logging.info(
+                    f"💾 Database size: {db_size_gb:.2f} GB / {max_size_gb} GB ({usage_percent:.1f}%)"
+                )
+                
+                if usage_percent > 90:
+                    bt.logging.warning(
+                        "⚠️ Database approaching size limit! Consider increasing max_database_size_gb_hint"
+                    )
+                
+            except Exception as e:
+                bt.logging.error(f"Error in data cleanup: {e}")
+                bt.logging.error(traceback.format_exc())
+            
+            # Run cleanup daily
+            time.sleep(dt.timedelta(days=1).total_seconds())
 
     def upload_s3_partitioned(self):
         """Upload DD data to S3 in partitioned format"""
-        # Wait 10 minutes before starting first upload
-        time_sleep_val = dt.timedelta(minutes=30).total_seconds()
+        # Start uploading sooner to build S3 credibility faster
+        time_sleep_val = dt.timedelta(minutes=10).total_seconds()  # Reduced from 30
         time.sleep(time_sleep_val)
 
         while not self.should_exit:
             try:
                 bt.logging.info("Starting S3 partitioned upload for DD data")
                 success = self.s3_partitioned_uploader.upload_dd_data()
+                
                 if success:
                     bt.logging.success("S3 partitioned upload completed successfully")
+                    # Add metrics for monitoring
+                    bt.logging.info(f"S3 upload cycle completed at {dt.datetime.utcnow()}")
                 else:
                     bt.logging.warning(
-                        "S3 partitioned upload completed with some failures"
+                        "S3 partitioned upload completed with some failures - check data quality!"
                     )
-            except Exception:
+                    # Alert on failures (critical for S3 boost)
+                    
+            except Exception as e:
+                bt.logging.error(f"S3 upload error: {e}")
                 bt.logging.error(traceback.format_exc())
+                # Don't let one failure stop future uploads
+                bt.logging.info("Will retry S3 upload in next cycle")
 
-            # Upload every 2 hours
-            time_sleep_val = dt.timedelta(hours=2).total_seconds()
+            # Upload more frequently (every 90 minutes instead of 2 hours)
+            # This ensures fresher S3 data and more frequent validation opportunities
+            time_sleep_val = dt.timedelta(minutes=90).total_seconds()
             time.sleep(time_sleep_val)
 
     def run_on_demand(self):
@@ -431,10 +489,17 @@ class Miner:
                 bt.logging.exception("Failed to process item from on_demand_job_queue")
 
     async def scrape_on_demand_job(self, job_request: OnDemandJob):
+        # Track performance for optimization
+        job_start_time = dt.datetime.now(dt.timezone.utc)
+        
         try:
             bt.logging.info(
-                f"Starting on demand scrape for job with id {job_request.id}:\n\n {job_request}"
+                f"🚀 Starting on demand scrape for job with id {job_request.id}:\n\n {job_request}"
             )
+            
+            # Calculate time remaining
+            time_to_expiry = (job_request.expire_at - dt.datetime.now(dt.timezone.utc)).total_seconds()
+            bt.logging.info(f"Time until expiry: {time_to_expiry:.1f} seconds")
 
             # map job request to existing synapse on demand
             usernames: typing.Optional[typing.List[str]] = []
@@ -485,24 +550,60 @@ class Miner:
             )
 
             data = synapse_resp.data
+            
+            # Log performance metrics
+            scrape_duration = (dt.datetime.now(dt.timezone.utc) - job_start_time).total_seconds()
+            bt.logging.info(
+                f"⏱️ Scraped {len(data)} entities in {scrape_duration:.2f} seconds for job_id: {job_request.id}"
+            )
+            
+            # Warn if slow (affects speed multiplier)
+            if scrape_duration > 30:
+                bt.logging.warning(f"⚠️ Slow scrape time ({scrape_duration:.1f}s) - will reduce speed multiplier!")
+                bt.logging.warning("Consider optimizing scraper or caching data")
+            
+            # Check volume vs limit
+            volume_percentage = (len(data) / job_request.limit * 100) if job_request.limit > 0 else 100
+            bt.logging.info(f"📊 Volume: {len(data)}/{job_request.limit} ({volume_percentage:.1f}%)")
+            
+            if volume_percentage < 50:
+                bt.logging.warning(f"⚠️ Low volume ({volume_percentage:.1f}%) - will reduce volume multiplier!")
+            
             bt.logging.debug(
-                f"Scraped (through synapse) on demand data entities for job_id: {job_request.id}, payload:\n\n{data}"
+                f"Scraped (through synapse) on demand data entities for job_id: {job_request.id}"
             )
 
             miner_upload = OnDemandMinerUpload(data_entities=data)
             bt.logging.debug(f"\nprocessed data (DataContent form): {miner_upload}")
 
             bt.logging.info(
-                f"Submitting and uploading data for job with id: {job_request.id}"
+                f"📤 Submitting and uploading data for job with id: {job_request.id}"
             )
             try:
                 async with self._on_demand_client() as client:
                     await client.miner_submit_and_upload(
                         job_id=job_request.id, data=miner_upload
                     )
-            except:
+                
+                # Log final timing
+                total_duration = (dt.datetime.now(dt.timezone.utc) - job_start_time).total_seconds()
+                bt.logging.success(
+                    f"✅ OnDemand job {job_request.id} completed in {total_duration:.2f}s total"
+                )
+                
+                # Estimate reward multipliers
+                speed_mult = max(0.1, min(1.0, 1.0 - (total_duration / 120)))
+                volume_mult = min(1.0, len(data) / job_request.limit) if job_request.limit > 0 else 1.0
+                estimated_reward = 200_000_000 * speed_mult * volume_mult
+                
+                bt.logging.info(
+                    f"💰 Estimated OnDemand reward: {estimated_reward:,.0f} "
+                    f"(speed: {speed_mult:.2f}, volume: {volume_mult:.2f})"
+                )
+                
+            except Exception as upload_error:
                 bt.logging.exception(
-                    f"Failed to submit and upload data for job with {job_request.id}"
+                    f"Failed to submit and upload data for job with {job_request.id}: {upload_error}"
                 )
         except:
             bt.logging.exception("Failed to process scrape on demand job")
@@ -515,29 +616,51 @@ class Miner:
         if not self.is_running:
             bt.logging.debug("Starting miner in background thread.")
             self.should_exit = False
+            
+            # Main run thread
             self.thread = threading.Thread(target=self.run, daemon=True)
             self.thread.start()
+            
+            # Index refresh thread
             self.compressed_index_refresh_thread = threading.Thread(
                 target=self.refresh_index, daemon=True
             )
             self.compressed_index_refresh_thread.start()
+            
+            # Dynamic desirability lookup thread
             self.lookup_thread = threading.Thread(
                 target=self.get_updated_lookup, daemon=True
             )
             self.lookup_thread.start()
 
-            self.s3_partitioned_thread = threading.Thread(
-                target=self.upload_s3_partitioned, daemon=True
-            )
-            self.s3_partitioned_thread.start()
+            # S3 upload thread (if enabled)
+            if self.use_uploader and not self.config.offline:
+                self.s3_partitioned_thread = threading.Thread(
+                    target=self.upload_s3_partitioned, daemon=True
+                )
+                self.s3_partitioned_thread.start()
+                bt.logging.success("✅ S3 uploader thread started - critical for S3 boost!")
+            else:
+                bt.logging.warning("⚠️ S3 uploader disabled - you're missing up to 200M score boost!")
+                bt.logging.warning("Enable with --use_uploader=True flag")
 
+            # OnDemand thread
             self.on_demand_thread = threading.Thread(
                 target=self.run_on_demand, daemon=True
             )
             self.on_demand_thread.start()
+            bt.logging.success("✅ OnDemand thread started - critical for OnDemand boost!")
+            
+            # Data cleanup thread
+            self.cleanup_thread = threading.Thread(
+                target=self.cleanup_old_data, daemon=True
+            )
+            self.cleanup_thread.start()
+            bt.logging.info("✅ Data cleanup thread started")
 
             self.is_running = True
-            bt.logging.debug("Started")
+            bt.logging.success("🚀 All miner threads started successfully!")
+            bt.logging.info("Monitor logs for score, credibility, and boost information")
 
     def stop_run_thread(self):
         """
@@ -548,9 +671,16 @@ class Miner:
             self.should_exit = True
             self.thread.join(5)
             self.compressed_index_refresh_thread.join(5)
-            self.s3_partitioned_thread.join(5)
+            
+            if hasattr(self, 's3_partitioned_thread'):
+                self.s3_partitioned_thread.join(5)
+                
             self.lookup_thread.join(5)
             self.on_demand_thread.join(5)
+            
+            # Stop cleanup thread
+            if hasattr(self, 'cleanup_thread'):
+                self.cleanup_thread.join(5)
 
             self.is_running = False
             bt.logging.debug("Stopped")
@@ -604,11 +734,30 @@ class Miner:
             f"Block:{self.metagraph.block.item()} | "
             f"Stake:{self.metagraph.S[self.uid]} | "
             f"Incentive:{self.metagraph.I[self.uid]} | "
-            f"Relative Incentive:{relative_incentive} | "
-            f"Position:{position} | "
+            f"Relative Incentive:{relative_incentive:.4f} | "
+            f"Position:{position + 1}/{len(self.metagraph.hotkeys)} | "
             f"Emission:{self.metagraph.E[self.uid]}"
         )
         bt.logging.info(log)
+        
+        # Add data health check
+        try:
+            index = self.storage.get_compressed_index(bucket_count_limit=1000)
+            bucket_count = CompressedMinerIndex.bucket_count(index)
+            index_size = CompressedMinerIndex.size_bytes(index)
+            
+            bt.logging.info(
+                f"📊 Data Status: {bucket_count} buckets, {index_size / 1024 / 1024:.2f} MB index size"
+            )
+            
+            # Warn if data is getting stale or too small
+            if bucket_count < 100:
+                bt.logging.warning("⚠️ Low bucket count - consider scraping more data!")
+            elif bucket_count > 300_000:
+                bt.logging.warning("⚠️ High bucket count - approaching limit! Consider data cleanup.")
+                
+        except Exception as e:
+            bt.logging.debug(f"Could not retrieve data status: {e}")
 
     async def get_index(self, synapse: GetMinerIndex) -> GetMinerIndex:
         """Runs after the GetMinerIndex synapse has been deserialized (i.e. after synapse.data is available)."""
