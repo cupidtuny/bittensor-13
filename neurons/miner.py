@@ -202,11 +202,37 @@ class Miner:
         """
         while not self.should_exit:
             try:
+                refresh_start = time.time()
+                refresh_time = dt.datetime.now(dt.timezone.utc)
+                
+                bt.logging.info(
+                    f"🔄 [{refresh_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Starting index refresh..."
+                )
+                
                 # Refresh the index if it hasn't been refreshed in the configured time period.
-                self.storage.refresh_compressed_index(
+                refreshed = self.storage.refresh_compressed_index(
                     time_delta=constants.MINER_CACHE_FRESHNESS
                 )
-                bt.logging.trace("Refresh index thread finished refreshing the index.")
+                
+                refresh_duration = time.time() - refresh_start
+                
+                if refreshed:
+                    # Get index stats
+                    index = self.storage.get_compressed_index(bucket_count_limit=1000)
+                    bucket_count = CompressedMinerIndex.bucket_count(index)
+                    index_size = CompressedMinerIndex.size_bytes(index)
+                    
+                    bt.logging.success(
+                        f"✅ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Index refresh completed:\n"
+                        f"   └─ Buckets: {bucket_count:,}\n"
+                        f"   └─ Size: {index_size:,} bytes ({index_size/1024/1024:.2f} MB)\n"
+                        f"   └─ Duration: {refresh_duration:.3f}s"
+                    )
+                else:
+                    bt.logging.trace(
+                        f"⏭️ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Index still fresh, skipping refresh"
+                    )
+                
                 # Wait freshness period + 1 minute to try refreshing again.
                 # Wait the additional minute to ensure that the next refresh sees a 'stale' index.
                 time.sleep(
@@ -215,7 +241,10 @@ class Miner:
                     ).total_seconds()
                 )
             # In case of unforeseen errors, the refresh thread will log the error and continue operations.
-            except Exception:
+            except Exception as e:
+                bt.logging.error(
+                    f"❌ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Index refresh error: {e}"
+                )
                 bt.logging.error(traceback.format_exc())
                 # Sleep 5 minutes to avoid constant refresh attempts if they are consistently erroring.
                 time.sleep(60 * 5)
@@ -420,15 +449,28 @@ class Miner:
     async def poll_on_demand_active_jobs(self):
         while not self.should_exit:
             try:
-                since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=2)
-                bt.logging.info(f"Pulling latest active jobs")
+                poll_time = dt.datetime.now(dt.timezone.utc)
+                since = poll_time - dt.timedelta(minutes=2)
+                
+                bt.logging.info(
+                    f"🔍 [{poll_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Polling OnDemand jobs (since: {since.strftime('%H:%M:%S')})"
+                )
 
                 async with self._on_demand_client() as client:
                     active_jobs_response = await client.miner_list_active_jobs(
                         req=ListActiveJobsRequest(since=since)
                     )
-            except:
-                bt.logging.exception("Failed to list active jobs")
+                
+                bt.logging.info(
+                    f"📊 [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] OnDemand poll results:\n"
+                    f"   └─ Total jobs: {len(active_jobs_response.jobs)}\n"
+                    f"   └─ Already processed: {len([j for j in active_jobs_response.jobs if j.id in self.processed_job_ids_cache])}"
+                )
+                
+            except Exception as e:
+                bt.logging.error(
+                    f"❌ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Failed to list active jobs: {e}"
+                )
                 await asyncio.sleep(5.0)
                 continue
 
@@ -441,15 +483,20 @@ class Miner:
 
                 if len(jobs_to_process) > 0:
                     bt.logging.info(
-                        f"Adding {len(active_jobs_response.jobs)} to on demand scrape queue"
+                        f"➕ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Adding {len(jobs_to_process)} new jobs to queue:\n"
+                        + "\n".join([f"   └─ Job ID: {job.id}, Platform: {job.job.platform}, Limit: {job.limit}, Expires: {job.expire_at.strftime('%H:%M:%S')}" 
+                                    for job in jobs_to_process[:5]])
+                        + (f"\n   └─ ... and {len(jobs_to_process) - 5} more" if len(jobs_to_process) > 5 else "")
                     )
 
                 for job in jobs_to_process:
                     await self.on_demand_job_queue.put(job)
-
                     self.processed_job_ids_cache.add(job.id)
-            except:
-                bt.logging.exception("Failed to append to on_demand_job_queue")
+                    
+            except Exception as e:
+                bt.logging.error(
+                    f"❌ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Failed to add to queue: {e}"
+                )
 
             await asyncio.sleep(5.0)
 
@@ -710,17 +757,31 @@ class Miner:
 
     def resync_metagraph(self):
         """Resyncs the metagraph and updates the hotkeys and moving averages based on the new metagraph."""
-        bt.logging.info("Attempting to resync the metagraph.")
+        resync_time = dt.datetime.now(dt.timezone.utc)
+        bt.logging.info(f"🔄 [{resync_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Resyncing metagraph...")
 
         # Sync the metagraph.
         new_metagraph = self.subtensor.metagraph(netuid=self.config.netuid)
+        
+        # Get miner stats before and after
+        old_block = self.metagraph.block.item() if hasattr(self, 'metagraph') else 0
+        new_block = new_metagraph.block.item()
+        
         with self.lock:
             self.metagraph = new_metagraph
 
-        bt.logging.success("Successfuly resynced the metagraph.")
+        bt.logging.success(
+            f"✅ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Metagraph resynced:\n"
+            f"   └─ Block: {old_block} → {new_block} (+{new_block - old_block})\n"
+            f"   └─ Total neurons: {len(new_metagraph.hotkeys)}\n"
+            f"   └─ Your UID: {self.uid}"
+        )
 
     def _log_status(self, step: int):
-        """Logs a summary of the miner status in the subnet."""
+        """Logs a comprehensive summary of the miner status in the subnet."""
+        status_time = dt.datetime.now(dt.timezone.utc)
+        
+        # Calculate position and relative incentive
         relative_incentive = self.metagraph.I[self.uid].item() / max(self.metagraph.I)
         incentive_and_hk = zip(self.metagraph.I, self.metagraph.hotkeys)
         incentive_and_hk = sorted(incentive_and_hk, key=lambda x: x[0], reverse=True)
@@ -729,45 +790,88 @@ class Miner:
             if hk == self.wallet.hotkey.ss58_address:
                 position = i
                 break
-        log = (
-            f"Step:{step} | "
-            f"Block:{self.metagraph.block.item()} | "
-            f"Stake:{self.metagraph.S[self.uid]} | "
-            f"Incentive:{self.metagraph.I[self.uid]} | "
-            f"Relative Incentive:{relative_incentive:.4f} | "
-            f"Position:{position + 1}/{len(self.metagraph.hotkeys)} | "
-            f"Emission:{self.metagraph.E[self.uid]}"
-        )
-        bt.logging.info(log)
         
-        # Add data health check
+        # Get data health metrics
         try:
             index = self.storage.get_compressed_index(bucket_count_limit=1000)
             bucket_count = CompressedMinerIndex.bucket_count(index)
             index_size = CompressedMinerIndex.size_bytes(index)
-            
-            bt.logging.info(
-                f"📊 Data Status: {bucket_count} buckets, {index_size / 1024 / 1024:.2f} MB index size"
-            )
-            
-            # Warn if data is getting stale or too small
-            if bucket_count < 100:
-                bt.logging.warning("⚠️ Low bucket count - consider scraping more data!")
-            elif bucket_count > 300_000:
-                bt.logging.warning("⚠️ High bucket count - approaching limit! Consider data cleanup.")
-                
+            db_size_gb = self.storage.get_database_size_gb()
+            max_db_size = self.config.neuron.max_database_size_gb_hint
+            db_usage_pct = (db_size_gb / max_db_size) * 100
         except Exception as e:
+            bucket_count = 0
+            index_size = 0
+            db_size_gb = 0
+            db_usage_pct = 0
             bt.logging.debug(f"Could not retrieve data status: {e}")
+        
+        # Create comprehensive status log
+        status_log = f"""
+╔══════════════════════════════════════════════════════════════════════════════╗
+║ 📊 MINER STATUS REPORT - [{status_time.strftime('%Y-%m-%d %H:%M:%S UTC')}]
+╠══════════════════════════════════════════════════════════════════════════════╣
+║ 🔗 NETWORK METRICS
+║    └─ Step: {step}
+║    └─ Block: {self.metagraph.block.item():,}
+║    └─ Network UID: {self.uid}
+║    └─ Total Neurons: {len(self.metagraph.hotkeys)}
+║
+║ 💰 PERFORMANCE METRICS
+║    └─ Position: #{position + 1} / {len(self.metagraph.hotkeys)}
+║    └─ Incentive: {self.metagraph.I[self.uid]:.6f}
+║    └─ Relative Incentive: {relative_incentive:.4f} ({relative_incentive*100:.2f}%)
+║    └─ Emission: {self.metagraph.E[self.uid]:.6f} TAO
+║    └─ Stake: {self.metagraph.S[self.uid]:.4f} TAO
+║
+║ 📦 DATA METRICS
+║    └─ Total Buckets: {bucket_count:,}
+║    └─ Index Size: {index_size:,} bytes ({index_size/1024/1024:.2f} MB)
+║    └─ Database Size: {db_size_gb:.2f} GB / {max_db_size} GB ({db_usage_pct:.1f}%)
+║
+║ ⚙️  SYSTEM STATUS
+║    └─ Hotkey: {self.wallet.hotkey.ss58_address}
+║    └─ Uptime Step: {step}
+║    └─ S3 Uploader: {'✅ Enabled' if self.use_uploader else '❌ Disabled'}
+║    └─ Gravity Retrieval: {'✅ Enabled' if self.use_gravity_retrieval else '❌ Disabled'}
+╚══════════════════════════════════════════════════════════════════════════════╝
+"""
+        bt.logging.info(status_log)
+        
+        # Add warnings if needed
+        if bucket_count < 100:
+            bt.logging.warning(
+                f"⚠️ [{status_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Low bucket count ({bucket_count}) - consider scraping more data!"
+            )
+        elif bucket_count > 300_000:
+            bt.logging.warning(
+                f"⚠️ [{status_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] High bucket count ({bucket_count:,}) - approaching limit! Consider data cleanup."
+            )
+        
+        if db_usage_pct > 90:
+            bt.logging.warning(
+                f"⚠️ [{status_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Database usage high ({db_usage_pct:.1f}%) - approaching limit!"
+            )
+        
+        if position > len(self.metagraph.hotkeys) * 0.75:
+            bt.logging.warning(
+                f"⚠️ [{status_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Position is in bottom 25% - consider optimizing!"
+            )
 
     async def get_index(self, synapse: GetMinerIndex) -> GetMinerIndex:
         """Runs after the GetMinerIndex synapse has been deserialized (i.e. after synapse.data is available)."""
+        request_time = dt.datetime.now(dt.timezone.utc)
+        request_start = time.time()
+        
         bt.logging.info(
-            f"Got to a GetMinerIndex request from {synapse.dendrite.hotkey}."
+            f"📥 [{request_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] GetMinerIndex request from {synapse.dendrite.hotkey}"
         )
 
         # Only synapse.version 4 is supported at this time.
         if synapse.version < 4:
-            bt.logging.error(f"Unsupported protocol version: {synapse.version}.")
+            bt.logging.error(
+                f"❌ [{request_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Unsupported protocol version: {synapse.version}"
+            )
             return synapse
 
         # Return the appropriate amount of max buckets based on protocol of the requesting validator.
@@ -775,9 +879,16 @@ class Miner:
             bucket_count_limit=constants.DATA_ENTITY_BUCKET_COUNT_LIMIT_PER_MINER_INDEX_PROTOCOL_4
         )
         synapse.compressed_index_serialized = compressed_index.model_dump_json()
+        
+        duration = time.time() - request_start
+        response_time = dt.datetime.now(dt.timezone.utc)
+        
         bt.logging.success(
-            f"Returning compressed miner index of {CompressedMinerIndex.size_bytes(compressed_index)} bytes "
-            + f"across {CompressedMinerIndex.bucket_count(compressed_index)} buckets to {synapse.dendrite.hotkey}."
+            f"📤 [{response_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Returning compressed miner index:\n"
+            f"   └─ Validator: {synapse.dendrite.hotkey}\n"
+            f"   └─ Size: {CompressedMinerIndex.size_bytes(compressed_index):,} bytes\n"
+            f"   └─ Buckets: {CompressedMinerIndex.bucket_count(compressed_index):,}\n"
+            f"   └─ Duration: {duration:.3f}s"
         )
 
         synapse.version = constants.PROTOCOL_VERSION
@@ -796,8 +907,16 @@ class Miner:
         self, synapse: GetDataEntityBucket
     ) -> GetDataEntityBucket:
         """Runs after the GetDataEntityBucket synapse has been deserialized (i.e. after synapse.data is available)."""
+        request_time = dt.datetime.now(dt.timezone.utc)
+        request_start = time.time()
+        
         bt.logging.info(
-            f"Got to a GetDataEntityBucket request from {synapse.dendrite.hotkey} for Bucket ID: {str(synapse.data_entity_bucket_id)}."
+            f"📥 [{request_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] GetDataEntityBucket request:\n"
+            f"   └─ Validator: {synapse.dendrite.hotkey}\n"
+            f"   └─ Bucket ID: {str(synapse.data_entity_bucket_id)}\n"
+            f"   └─ Source: {synapse.data_entity_bucket_id.source}\n"
+            f"   └─ Label: {synapse.data_entity_bucket_id.label}\n"
+            f"   └─ TimeBucket: {synapse.data_entity_bucket_id.time_bucket.id}"
         )
 
         # List all the data entities that this miner has for the requested DataEntityBucket.
@@ -806,8 +925,17 @@ class Miner:
         )
         synapse.version = constants.PROTOCOL_VERSION
 
+        duration = time.time() - request_start
+        response_time = dt.datetime.now(dt.timezone.utc)
+        total_size = sum(entity.content_size_bytes for entity in synapse.data_entities)
+        
         bt.logging.success(
-            f"Returning Bucket ID: {str(synapse.data_entity_bucket_id)} with {len(synapse.data_entities)} entities to {synapse.dendrite.hotkey}."
+            f"📤 [{response_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Returning DataEntityBucket:\n"
+            f"   └─ Validator: {synapse.dendrite.hotkey}\n"
+            f"   └─ Bucket ID: {str(synapse.data_entity_bucket_id)}\n"
+            f"   └─ Entities: {len(synapse.data_entities)}\n"
+            f"   └─ Total Size: {total_size:,} bytes ({total_size/1024/1024:.2f} MB)\n"
+            f"   └─ Duration: {duration:.3f}s"
         )
 
         return synapse
@@ -918,14 +1046,24 @@ class Miner:
         self, synapse: GetContentsByBuckets
     ) -> GetContentsByBuckets:
         """Used to bulk expose raw contents for all entities within the requested buckets to validators for user queries."""
+        request_time = dt.datetime.now(dt.timezone.utc)
+        request_start = time.time()
+        
         bt.logging.info(
-            f"Got to a GetContentsByBuckets request from {synapse.dendrite.hotkey} for Bucket IDs: {str(synapse.data_entity_bucket_ids)}."
+            f"📥 [{request_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] GetContentsByBuckets request:\n"
+            f"   └─ Validator: {synapse.dendrite.hotkey}\n"
+            f"   └─ Bucket Count: {len(synapse.data_entity_bucket_ids)}\n"
+            f"   └─ Bucket IDs: {[str(bid) for bid in synapse.data_entity_bucket_ids[:3]]}{'...' if len(synapse.data_entity_bucket_ids) > 3 else ''}"
         )
 
         # Check that the maximum number of buckets to be requested at once is respected.
         if len(synapse.data_entity_bucket_ids) > constants.BULK_BUCKETS_COUNT_LIMIT:
             bt.logging.warning(
-                f"Rejecting GetContentsByBuckets request from {synapse.dendrite.hotkey} at {synapse.dendrite.ip} for requesting {len(synapse.data_entity_bucket_ids)} data entity buckets over limit of {constants.BULK_BUCKETS_COUNT_LIMIT}."
+                f"❌ [{request_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Rejecting GetContentsByBuckets:\n"
+                f"   └─ Validator: {synapse.dendrite.hotkey} @ {synapse.dendrite.ip}\n"
+                f"   └─ Requested: {len(synapse.data_entity_bucket_ids)} buckets\n"
+                f"   └─ Limit: {constants.BULK_BUCKETS_COUNT_LIMIT}\n"
+                f"   └─ Reason: Over limit"
             )
             return synapse
 
@@ -938,8 +1076,18 @@ class Miner:
         ]
         synapse.version = constants.PROTOCOL_VERSION
 
+        duration = time.time() - request_start
+        response_time = dt.datetime.now(dt.timezone.utc)
+        total_entities = sum(len(contents) for (_, contents) in synapse.bucket_ids_to_contents)
+        total_size = sum(sum(c.content_size_bytes for c in contents) for (_, contents) in synapse.bucket_ids_to_contents)
+        
         bt.logging.success(
-            f"Returning Bucket IDs: {str(synapse.data_entity_bucket_ids)} with {sum(len(contents) for (_, contents) in synapse.bucket_ids_to_contents)} entities to {synapse.dendrite.hotkey}."
+            f"📤 [{response_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Returning bulk contents:\n"
+            f"   └─ Validator: {synapse.dendrite.hotkey}\n"
+            f"   └─ Buckets: {len(synapse.bucket_ids_to_contents)}\n"
+            f"   └─ Total Entities: {total_entities:,}\n"
+            f"   └─ Total Size: {total_size:,} bytes ({total_size/1024/1024:.2f} MB)\n"
+            f"   └─ Duration: {duration:.3f}s"
         )
 
         return synapse
@@ -1027,10 +1175,19 @@ class Miner:
         """
         Wrapper for synchronizing the state of the network for the given miner.
         """
+        sync_time = dt.datetime.now(dt.timezone.utc)
+        bt.logging.info(
+            f"🔄 [{sync_time.strftime('%Y-%m-%d %H:%M:%S UTC')}] Starting network sync..."
+        )
+        
         # Ensure miner hotkey is still registered on the network.
         self.check_registered()
 
         self.resync_metagraph()
+        
+        bt.logging.success(
+            f"✅ [{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}] Network sync completed"
+        )
 
     def check_registered(self):
         # --- Check for registration.
